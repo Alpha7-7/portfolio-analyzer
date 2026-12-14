@@ -1,44 +1,58 @@
-"""Smoke tests: run the real Streamlit script headlessly and check it renders."""
+"""Headless runs of the real Streamlit app with an offline price snapshot and no Groq key."""
 
+import sys
 from pathlib import Path
 
+import pandas as pd
+import pytest
 from streamlit.testing.v1 import AppTest
 
-APP = str(Path(__file__).resolve().parents[1] / "app.py")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from utils.data_processing import read_csv, validate_transactions  # noqa: E402
 
 
-def _run(**session):
-    at = AppTest.from_file(APP, default_timeout=60)
-    for k, v in session.items():
-        at.session_state[k] = v
+@pytest.fixture(autouse=True)
+def offline(monkeypatch, tmp_path):
+    snap = tmp_path / "prices.csv"
+    pd.DataFrame({"ticker": ["AAPL", "MSFT", "TSLA"], "price": [200.0, 430.0, 250.0],
+                  "prev_close": [202.0, 425.0, 255.0], "as_of": "2026-12-11"}).to_csv(snap, index=False)
+    monkeypatch.setenv("PRICE_SNAPSHOT_CSV", str(snap))
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.chdir(ROOT)
+
+
+def run(tx=None):
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60)
+    if tx is not None:
+        at.session_state["transactions"] = tx
     return at.run()
 
 
-def test_sample_portfolio_renders_without_errors():
-    at = _run()
+def test_no_upload_prompts_user():
+    at = run()
+    assert not at.exception
+    assert any("Upload a transaction CSV" in i.value for i in at.info)
+
+
+def test_all_four_tabs_render_with_sample():
+    tx = validate_transactions(read_csv(ROOT / "data" / "sample_transactions.csv"))[0]
+    at = run(tx)
     assert not at.exception, at.exception
-    assert not at.error
+    assert len(at.tabs) == 4
     labels = [m.label for m in at.metric]
-    assert "Market value" in labels and "Sharpe ratio" in labels
-    assert len(at.tabs) == 5
+    for needed in ["Total Current Portfolio Value", "Total Investment", "Total Sells", "Total Return", "XIRR"]:
+        assert needed in labels
+    values = {m.label: m.value for m in at.metric}
+    assert values["Total Current Portfolio Value"] == "$6,870.00"
+    assert values["Total Investment"] == "$15,722.94"
+    # missing Groq key -> warnings, not crashes
+    assert any("GROQ_API_KEY" in w.value for w in at.warning)
 
 
-def test_deselecting_all_holdings_shows_empty_state():
-    at = _run()
-    at.sidebar.multiselect[1].set_value([]).run()
+def test_oversell_shows_error():
+    tx = validate_transactions(pd.DataFrame({"ticker": ["AAPL", "AAPL"], "date": ["2024-01-01", "2024-02-01"],
+                                             "transaction_type": ["Buy", "Sell"], "quantity": ["1", "2"], "price": ["10", "12"]}))[0]
+    at = run(tx)
     assert not at.exception
-    assert any("No data for these filters" in w.value for w in at.warning)
-
-
-def test_sector_filter_narrows_holdings():
-    at = _run()
-    at.sidebar.multiselect[0].set_value(["Technology"]).run()
-    assert not at.exception
-    assert "4 holdings" in at.caption[0].value
-
-
-def test_short_window_still_renders():
-    at = _run()
-    at.sidebar.segmented_control[0].set_value("1M").run()
-    assert not at.exception, at.exception
-    assert not at.error
+    assert any("exceeds" in e.value for e in at.error)
