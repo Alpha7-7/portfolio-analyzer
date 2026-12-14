@@ -28,6 +28,10 @@ def render(a: dict):
         with st.chat_message(m["role"]):
             st.markdown(m["content"].replace("$", "\\$"))
 
+    with st.expander("Context sent to Groq with every question"):
+        st.caption("The model sees only this JSON: your transactions, FIFO holdings, prices and computed metrics.")
+        st.code(context_for(a), language="json")
+
     question = st.chat_input("Ask about your portfolio...") or clicked
     if not question:
         if not history:
